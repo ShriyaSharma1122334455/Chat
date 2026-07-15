@@ -25,3 +25,11 @@ This log records the working increments of the distributed real-time chat demo. 
 - **Design decision:** A message requires a joined `roomId` and is emitted only to that Socket.io room. Presence uses one Redis key per `(room, socket)` with a 30-second TTL (configurable); clients renew all room keys through a heartbeat. Values are user IDs, so room presence is deduplicated across multiple connections by the same user. Redis client 4.x is pinned because it is compatible with the installed Socket.io Redis adapter.
 - **Verification:** `npm.cmd run build` passed. `npm.cmd test` passed: 3 integration tests verify single-instance delivery, Redis delivery between two instances, room isolation, cross-instance user lists, and expiry of a connected client that misses its heartbeat (using a 1-second test TTL).
 - **Not yet done:** Token-bucket rate limiting, slow-consumer/backpressure policy, React demo client, load testing, and bottleneck investigation.
+
+## Step 4: Distributed rate limiting and slow-consumer policy
+
+- **Why:** A chat endpoint must protect shared resources from a noisy user, and it must avoid retaining an ever-growing outbound queue for clients that cannot read at the room's message rate.
+- **Files changed or added:** `src/chat-server.ts`, `src/server.ts`, `src/types.ts`, `tests/rate-limit.test.ts`, `BUILD_LOG.md`.
+- **Design decision:** The limiter is an atomic Redis Lua token bucket keyed by user ID, with a default capacity of 20 and refill rate of 10 messages/second. It is shared by all instances, gives short bursts without a fixed-window boundary effect, and returns `RATE_LIMITED` with a retry duration. Chat fan-out uses Socket.io volatile packets: when a transport is not writable, the packet is dropped rather than buffered. This favors current conversation state and protects process memory; clients can recover context from a future durable-history feature, which is intentionally out of scope.
+- **Verification:** `npm.cmd run build` passed. `npm.cmd test` passed: 4 integration tests. The new test spends a two-message allowance on instance A then confirms the same user is rejected on instance B with the clear `RATE_LIMITED` error.
+- **Not yet done:** Minimal React demo client, load-test script and execution, measured bottleneck remediation, and final operational documentation.

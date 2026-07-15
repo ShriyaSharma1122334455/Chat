@@ -12,6 +12,8 @@ export interface ChatServerOptions {
   port: number;
   redisUrl?: string;
   presenceTtlSeconds?: number;
+  rateLimitCapacity?: number;
+  rateLimitRefillPerSecond?: number;
 }
 
 export interface ChatServer {
@@ -37,6 +39,29 @@ export function createChatServer(options: ChatServerOptions): ChatServer {
   let subscriber: RedisClientType | undefined;
   let closing = false;
   const presenceTtlSeconds = options.presenceTtlSeconds ?? 30;
+  const rateLimitCapacity = options.rateLimitCapacity ?? 20;
+  const rateLimitRefillPerSecond = options.rateLimitRefillPerSecond ?? 10;
+  const localBuckets = new Map<string, { tokens: number; updatedAt: number }>();
+
+  const tokenBucketScript = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local capacity = tonumber(ARGV[2])
+local refill = tonumber(ARGV[3])
+local values = redis.call('HMGET', key, 'tokens', 'updatedAt')
+local tokens = tonumber(values[1]) or capacity
+local updatedAt = tonumber(values[2]) or now
+tokens = math.min(capacity, tokens + math.max(0, now - updatedAt) * refill / 1000)
+if tokens < 1 then
+  local retryAfterMs = math.ceil((1 - tokens) * 1000 / refill)
+  redis.call('HMSET', key, 'tokens', tokens, 'updatedAt', now)
+  redis.call('PEXPIRE', key, math.ceil(capacity * 1000 / refill))
+  return {0, retryAfterMs}
+end
+redis.call('HMSET', key, 'tokens', tokens - 1, 'updatedAt', now)
+redis.call('PEXPIRE', key, math.ceil(capacity * 1000 / refill))
+return {1, 0}
+`;
 
   const presenceKey = (roomId: string, socketId: string) =>
     `presence:room:${encodeURIComponent(roomId)}:socket:${socketId}`;
@@ -55,6 +80,28 @@ export function createChatServer(options: ChatServerOptions): ChatServer {
 
   const emitPresence = async (roomId: string) => {
     io.to(roomId).emit("presence", { roomId, users: await roomUsers(roomId) });
+  };
+
+  const consumeToken = async (userId: string): Promise<{ allowed: boolean; retryAfterMs: number }> => {
+    const now = Date.now();
+    if (publisher) {
+      const result = await publisher.eval(tokenBucketScript, {
+        keys: [`rate:user:${encodeURIComponent(userId)}`],
+        arguments: [String(now), String(rateLimitCapacity), String(rateLimitRefillPerSecond)]
+      }) as unknown as [number, number];
+      return { allowed: result[0] === 1, retryAfterMs: result[1] };
+    }
+    const bucket = localBuckets.get(userId) ?? { tokens: rateLimitCapacity, updatedAt: now };
+    const elapsedSeconds = Math.max(0, now - bucket.updatedAt) / 1000;
+    bucket.tokens = Math.min(rateLimitCapacity, bucket.tokens + elapsedSeconds * rateLimitRefillPerSecond);
+    bucket.updatedAt = now;
+    if (bucket.tokens < 1) {
+      localBuckets.set(userId, bucket);
+      return { allowed: false, retryAfterMs: Math.ceil((1 - bucket.tokens) * 1000 / rateLimitRefillPerSecond) };
+    }
+    bucket.tokens -= 1;
+    localBuckets.set(userId, bucket);
+    return { allowed: true, retryAfterMs: 0 };
   };
 
   io.on("connection", (socket) => {
@@ -103,7 +150,7 @@ export function createChatServer(options: ChatServerOptions): ChatServer {
       acknowledge?.({ ok: true });
     });
 
-    socket.on("message", (incoming, acknowledge) => {
+    socket.on("message", async (incoming, acknowledge) => {
       const text = incoming?.text?.trim();
       const roomId = incoming?.roomId?.trim();
       if (!text || !roomId) {
@@ -116,6 +163,16 @@ export function createChatServer(options: ChatServerOptions): ChatServer {
         acknowledge?.({ ok: false });
         return;
       }
+      const rateLimit = await consumeToken(userId);
+      if (!rateLimit.allowed) {
+        socket.emit("error", {
+          code: "RATE_LIMITED",
+          message: `Message limit reached. Try again in ${rateLimit.retryAfterMs}ms.`,
+          retryAfterMs: rateLimit.retryAfterMs
+        });
+        acknowledge?.({ ok: false, retryAfterMs: rateLimit.retryAfterMs });
+        return;
+      }
 
       const message: ChatMessage = {
         id: randomUUID(),
@@ -125,7 +182,7 @@ export function createChatServer(options: ChatServerOptions): ChatServer {
         sentAt: new Date().toISOString(),
         instanceId: options.instanceId
       };
-      io.to(roomId).emit("message", message);
+      io.to(roomId).volatile.emit("message", message);
       acknowledge?.({ ok: true });
     });
 
