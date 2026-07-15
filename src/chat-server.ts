@@ -14,6 +14,10 @@ export interface ChatServerOptions {
   presenceTtlSeconds?: number;
   rateLimitCapacity?: number;
   rateLimitRefillPerSecond?: number;
+  rateLimitLeaseSize?: number;
+  roomMessageCapacity?: number;
+  roomMessageRefillPerSecond?: number;
+  maxConnections?: number;
 }
 
 export interface ChatServer {
@@ -35,19 +39,32 @@ export function createChatServer(options: ChatServerOptions): ChatServer {
   const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
     cors: { origin: "*" }
   });
+  io.use((_socket, next) => {
+    if (io.engine.clientsCount > (options.maxConnections ?? 100)) {
+      next(new Error("SERVER_AT_CAPACITY"));
+      return;
+    }
+    next();
+  });
   let publisher: RedisClientType | undefined;
   let subscriber: RedisClientType | undefined;
   let closing = false;
   const presenceTtlSeconds = options.presenceTtlSeconds ?? 30;
-  const rateLimitCapacity = options.rateLimitCapacity ?? 20;
-  const rateLimitRefillPerSecond = options.rateLimitRefillPerSecond ?? 10;
+  const rateLimitCapacity = options.rateLimitCapacity ?? 4;
+  const rateLimitRefillPerSecond = options.rateLimitRefillPerSecond ?? 2;
+  const rateLimitLeaseSize = options.rateLimitLeaseSize ?? 4;
+  const roomMessageCapacity = options.roomMessageCapacity ?? 100;
+  const roomMessageRefillPerSecond = options.roomMessageRefillPerSecond ?? 100;
   const localBuckets = new Map<string, { tokens: number; updatedAt: number }>();
+  const distributedLeases = new Map<string, { tokens: number; blockedUntil: number }>();
+  const roomBuckets = new Map<string, { tokens: number; updatedAt: number }>();
 
   const tokenBucketScript = `
 local key = KEYS[1]
 local now = tonumber(ARGV[1])
 local capacity = tonumber(ARGV[2])
 local refill = tonumber(ARGV[3])
+local requested = tonumber(ARGV[4])
 local values = redis.call('HMGET', key, 'tokens', 'updatedAt')
 local tokens = tonumber(values[1]) or capacity
 local updatedAt = tonumber(values[2]) or now
@@ -58,9 +75,10 @@ if tokens < 1 then
   redis.call('PEXPIRE', key, math.ceil(capacity * 1000 / refill))
   return {0, retryAfterMs}
 end
-redis.call('HMSET', key, 'tokens', tokens - 1, 'updatedAt', now)
+local granted = math.min(requested, math.floor(tokens))
+redis.call('HMSET', key, 'tokens', tokens - granted, 'updatedAt', now)
 redis.call('PEXPIRE', key, math.ceil(capacity * 1000 / refill))
-return {1, 0}
+return {granted, 0}
 `;
 
   const presenceKey = (roomId: string, socketId: string) =>
@@ -85,11 +103,24 @@ return {1, 0}
   const consumeToken = async (userId: string): Promise<{ allowed: boolean; retryAfterMs: number }> => {
     const now = Date.now();
     if (publisher) {
+      const lease = distributedLeases.get(userId);
+      if (lease && lease.tokens > 0) {
+        lease.tokens -= 1;
+        return { allowed: true, retryAfterMs: 0 };
+      }
+      if (lease && lease.blockedUntil > now) {
+        return { allowed: false, retryAfterMs: lease.blockedUntil - now };
+      }
       const result = await publisher.eval(tokenBucketScript, {
         keys: [`rate:user:${encodeURIComponent(userId)}`],
-        arguments: [String(now), String(rateLimitCapacity), String(rateLimitRefillPerSecond)]
+        arguments: [String(now), String(rateLimitCapacity), String(rateLimitRefillPerSecond), String(rateLimitLeaseSize)]
       }) as unknown as [number, number];
-      return { allowed: result[0] === 1, retryAfterMs: result[1] };
+      if (result[0] > 0) {
+        distributedLeases.set(userId, { tokens: result[0] - 1, blockedUntil: 0 });
+        return { allowed: true, retryAfterMs: 0 };
+      }
+      distributedLeases.set(userId, { tokens: 0, blockedUntil: now + result[1] });
+      return { allowed: false, retryAfterMs: result[1] };
     }
     const bucket = localBuckets.get(userId) ?? { tokens: rateLimitCapacity, updatedAt: now };
     const elapsedSeconds = Math.max(0, now - bucket.updatedAt) / 1000;
@@ -101,6 +132,21 @@ return {1, 0}
     }
     bucket.tokens -= 1;
     localBuckets.set(userId, bucket);
+    return { allowed: true, retryAfterMs: 0 };
+  };
+
+  const consumeRoomToken = (roomId: string): { allowed: boolean; retryAfterMs: number } => {
+    const now = Date.now();
+    const bucket = roomBuckets.get(roomId) ?? { tokens: roomMessageCapacity, updatedAt: now };
+    const elapsedSeconds = Math.max(0, now - bucket.updatedAt) / 1000;
+    bucket.tokens = Math.min(roomMessageCapacity, bucket.tokens + elapsedSeconds * roomMessageRefillPerSecond);
+    bucket.updatedAt = now;
+    if (bucket.tokens < 1) {
+      roomBuckets.set(roomId, bucket);
+      return { allowed: false, retryAfterMs: Math.ceil((1 - bucket.tokens) * 1000 / roomMessageRefillPerSecond) };
+    }
+    bucket.tokens -= 1;
+    roomBuckets.set(roomId, bucket);
     return { allowed: true, retryAfterMs: 0 };
   };
 
@@ -161,6 +207,16 @@ return {1, 0}
       if (!activeRooms.has(roomId)) {
         socket.emit("error", { code: "ROOM_NOT_JOINED", message: "Join the room before sending a message." });
         acknowledge?.({ ok: false });
+        return;
+      }
+      const roomLimit = consumeRoomToken(roomId);
+      if (!roomLimit.allowed) {
+        socket.emit("error", {
+          code: "ROOM_OVERLOADED",
+          message: `Room is temporarily overloaded. Try again in ${roomLimit.retryAfterMs}ms.`,
+          retryAfterMs: roomLimit.retryAfterMs
+        });
+        acknowledge?.({ ok: false, retryAfterMs: roomLimit.retryAfterMs });
         return;
       }
       const rateLimit = await consumeToken(userId);

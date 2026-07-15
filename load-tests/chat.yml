@@ -12,6 +12,7 @@ config:
   engines:
     socketio-v3:
       transports: ["websocket"]
+      reconnection: false
   ensure:
     p95: 250
     p99: 500

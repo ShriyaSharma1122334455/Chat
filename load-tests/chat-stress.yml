@@ -1,0 +1,28 @@
+config:
+  target: "http://127.0.0.1:3000"
+  processor: "./processor.cjs"
+  phases:
+    - duration: 10
+      arrivalRate: 40
+      rampTo: 100
+      name: ramp to 100 new connections per second
+    - duration: 20
+      arrivalRate: 100
+      name: sustain 100 new connections per second
+  engines:
+    socketio-v3:
+      transports: ["websocket"]
+      reconnection: false
+  ensure:
+    p95: 500
+    p99: 1000
+scenarios:
+  - name: room fan-out with acknowledgement timing
+    engine: socketio-v3
+    flow:
+      - emit: ["join_room", { "roomId": "load-room" }]
+        acknowledge: {}
+      - loop:
+          - function: "sendTimedMessage"
+          - think: 0.1
+        count: 20

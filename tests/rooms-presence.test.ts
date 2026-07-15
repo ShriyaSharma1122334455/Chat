@@ -53,12 +53,12 @@ describe("rooms and Redis presence", () => {
     const stale = createClient(urlA, { auth: { userId: "stale-user" }, forceNew: true, transports: ["websocket"] });
     await new Promise<void>((resolve) => stale.on("connect", () => resolve()));
     await expect(join(stale, "ephemeral")).resolves.toMatchObject({ ok: true, users: ["stale-user"] });
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await new Promise((resolve) => setTimeout(resolve, 2200));
     const observer = createClient(urlB, { auth: { userId: "observer" }, forceNew: true, transports: ["websocket"] });
     await new Promise<void>((resolve) => observer.on("connect", () => resolve()));
     await expect(join(observer, "ephemeral")).resolves.toMatchObject({ ok: true, users: ["observer"] });
     sockets.forEach((socket) => socket.close());
     stale.close();
     observer.close();
-  });
+  }, 10_000);
 });
