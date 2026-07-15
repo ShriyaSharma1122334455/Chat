@@ -33,8 +33,9 @@ describe("Redis pub/sub adapter", () => {
     const sockets: Socket[] = [alice, bob];
 
     await Promise.all(sockets.map((socket) => new Promise<void>((resolve) => socket.on("connect", () => resolve()))));
+    await Promise.all(sockets.map((socket) => new Promise<void>((resolve) => socket.emit("join_room", { roomId: "lobby" }, resolve))));
     const received = new Promise<{ text: string; instanceId: string }>((resolve) => bob.once("message", resolve));
-    alice.emit("message", { text: "cross-instance delivery" });
+    alice.emit("message", { roomId: "lobby", text: "cross-instance delivery" });
 
     await expect(received).resolves.toMatchObject({ text: "cross-instance delivery", instanceId: "instance-a" });
     sockets.forEach((socket) => socket.close());

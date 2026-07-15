@@ -17,3 +17,11 @@ This log records the working increments of the distributed real-time chat demo. 
 - **Design decision:** Each server creates a dedicated Redis publisher and duplicated subscriber, then installs Socket.io's Redis adapter. The adapter carries broadcasts between instance-local Socket.io registries; it does not make application state depend on one process.
 - **Verification:** `npm.cmd run build` passed. `npm.cmd test` passed: 2 integration tests, including two distinct ephemeral ports configured against Redis; a message from Alice on instance A arrived at Bob on instance B. `docker compose up -d redis` could not reach the local Docker engine, but Redis was already reachable at `127.0.0.1:6379`, allowing the real Redis-backed test to run.
 - **Not yet done:** Room scoping, TTL-backed presence, rate limits, slow-consumer handling, React demo client, load testing, and bottleneck investigation.
+
+## Step 3: Room-scoped chat and TTL-backed Redis presence
+
+- **Why:** Users need isolated conversations, and each instance needs a shared source of truth for who is active even when a connection dies without a clean disconnect.
+- **Files changed or added:** `package.json`, `package-lock.json`, `src/chat-server.ts`, `src/types.ts`, `tests/single-instance.test.ts`, `tests/redis-pubsub.test.ts`, `tests/rooms-presence.test.ts`, `BUILD_LOG.md`.
+- **Design decision:** A message requires a joined `roomId` and is emitted only to that Socket.io room. Presence uses one Redis key per `(room, socket)` with a 30-second TTL (configurable); clients renew all room keys through a heartbeat. Values are user IDs, so room presence is deduplicated across multiple connections by the same user. Redis client 4.x is pinned because it is compatible with the installed Socket.io Redis adapter.
+- **Verification:** `npm.cmd run build` passed. `npm.cmd test` passed: 3 integration tests verify single-instance delivery, Redis delivery between two instances, room isolation, cross-instance user lists, and expiry of a connected client that misses its heartbeat (using a 1-second test TTL).
+- **Not yet done:** Token-bucket rate limiting, slow-consumer/backpressure policy, React demo client, load testing, and bottleneck investigation.

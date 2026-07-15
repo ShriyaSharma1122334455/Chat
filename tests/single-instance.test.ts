@@ -24,8 +24,9 @@ describe("single instance chat", () => {
     const sockets: Socket[] = [alice, bob];
 
     await Promise.all(sockets.map((socket) => new Promise<void>((resolve) => socket.on("connect", () => resolve()))));
+    await Promise.all(sockets.map((socket) => new Promise<void>((resolve) => socket.emit("join_room", { roomId: "lobby" }, resolve))));
     const received = new Promise<{ userId: string; text: string }>((resolve) => bob.once("message", resolve));
-    alice.emit("message", { text: "hello from one instance" });
+    alice.emit("message", { roomId: "lobby", text: "hello from one instance" });
 
     await expect(received).resolves.toMatchObject({ userId: "alice", text: "hello from one instance" });
     sockets.forEach((socket) => socket.close());
