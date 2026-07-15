@@ -9,3 +9,11 @@ This log records the working increments of the distributed real-time chat demo. 
 - **Design decision:** Socket.io was selected over raw WebSockets for a compact typed event API, acknowledgements, and a clear upgrade path to a Redis adapter. A message is broadcast to every connection on the local instance; rooms and Redis are intentionally not present yet.
 - **Verification:** `npm.cmd run build` passed. `npm.cmd test` passed: 1 integration test connects two clients to one ephemeral server and confirms a message from Alice reaches Bob.
 - **Not yet done:** Cross-instance routing, rooms, Redis-backed presence, rate limits, slow-consumer handling, React demo client, load testing, and bottleneck investigation.
+
+## Step 2: Redis pub/sub cross-instance message routing
+
+- **Why:** A local Socket.io broadcast only reaches connections owned by one process. The Redis adapter relays broadcasts so independently running instances can reach each other's clients.
+- **Files changed or added:** `package.json`, `package-lock.json`, `src/chat-server.ts`, `src/server.ts`, `tests/single-instance.test.ts`, `tests/redis-pubsub.test.ts`, `docker-compose.yml`, `BUILD_LOG.md`.
+- **Design decision:** Each server creates a dedicated Redis publisher and duplicated subscriber, then installs Socket.io's Redis adapter. The adapter carries broadcasts between instance-local Socket.io registries; it does not make application state depend on one process.
+- **Verification:** `npm.cmd run build` passed. `npm.cmd test` passed: 2 integration tests, including two distinct ephemeral ports configured against Redis; a message from Alice on instance A arrived at Bob on instance B. `docker compose up -d redis` could not reach the local Docker engine, but Redis was already reachable at `127.0.0.1:6379`, allowing the real Redis-backed test to run.
+- **Not yet done:** Room scoping, TTL-backed presence, rate limits, slow-consumer handling, React demo client, load testing, and bottleneck investigation.
